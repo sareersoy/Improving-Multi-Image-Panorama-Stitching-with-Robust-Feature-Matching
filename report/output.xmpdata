@@ -1,0 +1,14 @@
+\Title        {Improving Multi-Image Panorama Stitching with Robust Dense Feature Matching}
+
+\Author       {Sare Naz Ersoy\sep Ceyhan Dogan}
+
+\Copyright    {Copyright \copyright\ 2026 Sare Naz Ersoy, Ceyhan Dogan}
+
+\Keywords     {panorama stitching\sep
+               feature matching\sep
+               RoMa\sep
+               SIFT\sep
+               homography estimation\sep
+               dense correspondences}
+
+\Subject      {This project implements and compares two multi-image panorama stitching pipelines: a classical SIFT-based baseline and a RoMa dense matching pipeline. Experiments on five benchmark sequences demonstrate that dense learned correspondences improve alignment robustness for long image chains.}

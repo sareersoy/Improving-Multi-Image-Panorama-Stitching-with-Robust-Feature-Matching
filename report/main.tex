@@ -1,0 +1,1041 @@
+\documentclass{article}
+
+\usepackage[a-2b]{pdfx}
+\usepackage{hyperref}
+\usepackage{titling}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{url}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{ragged2e}
+\usepackage{float}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{array}
+\usepackage{multirow}
+\usepackage{enumitem}
+
+% Code listing style
+\lstdefinestyle{pythonstyle}{
+  language=Python,
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{blue}\bfseries,
+  commentstyle=\color{gray}\itshape,
+  stringstyle=\color{orange},
+  breaklines=true,
+  frame=single,
+  numbers=left,
+  numberstyle=\tiny\color{gray},
+  xleftmargin=2em,
+}
+
+\include{vitals}
+
+\begin{document}
+
+% -----------------------------------------------------------------------
+% Title Page
+% -----------------------------------------------------------------------
+\begin{titlepage}
+\thispagestyle{empty}
+
+\begin{centering}
+
+\includegraphics[width=0.35\textwidth]{hacettepe_logo.png}
+
+\vspace{1cm}
+
+{\Large\bfseries Hacettepe University}\\[0.3cm]
+{\large Department of Computer Engineering}
+
+\vspace{1.5cm}
+
+{\LARGE\bfseries \thetitle}
+
+\vspace{1.5cm}
+
+{\large \theauthor}
+
+\vfill
+
+A project report submitted in partial fulfillment of the requirements
+for the course CMP682 -- Artificial Intelligence.
+
+\vspace{1cm}
+
+\thedate
+
+\end{centering}
+\end{titlepage}
+
+\pagenumbering{arabic}
+\thispagestyle{empty}
+
+% -----------------------------------------------------------------------
+% Abstract
+% -----------------------------------------------------------------------
+\begin{abstract}
+Multi-image panorama stitching is a fundamental computer vision task
+that combines overlapping photographs into a single wide field-of-view
+image. Classical pipelines based on sparse keypoint detectors such as
+SIFT \cite{lowe2004} become progressively less reliable as the number of
+images in a sequence grows, because small pairwise alignment errors
+accumulate into visible seams and geometric drift. This project
+investigates whether replacing sparse feature matching with dense
+learned correspondences can address this limitation.
+
+We implement and compare two complete panorama stitching pipelines on
+five benchmark sequences ranging from 6 to 18 images: a classical
+baseline using SIFT feature extraction, FLANN-based descriptor
+matching, Lowe's ratio test, a custom RANSAC homography estimator, and
+simple averaging-based blending; and a RoMa-based pipeline
+\cite{edstedt2024roma} that substitutes the entire matching stage with
+dense correspondences predicted by the RoMa outdoor model, combined
+with a homography quality gate that falls back to median-motion
+translation on failure. Both pipelines share a spherical warping
+preprocessing step and the same blending strategy.
+
+Experiments show that the RoMa pipeline produces more coherent global
+panoramas on longer sequences, achieving higher non-black pixel
+coverage on the two longest test sequences, while the classical
+baseline remains competitive on shorter sequences and often produces
+more compact output canvases. The primary costs of the dense approach
+are larger canvas size and significantly higher computational demand.
+These findings confirm that robust dense feature matching is a valuable
+component for multi-image panorama construction.
+\end{abstract}
+
+% -----------------------------------------------------------------------
+% 1. Introduction and Background
+% -----------------------------------------------------------------------
+\section{Introduction and Background}
+
+\subsection{Problem Statement}
+
+Panorama stitching aims to merge multiple overlapping images captured
+from a common viewpoint into a single wide-angle mosaic. The core
+challenge is to estimate accurate geometric transformations between
+consecutive image pairs so that, when warped onto a common canvas,
+content aligns seamlessly without visible seams, ghosting, or
+distortion.
+
+A well-known failure mode of sequential stitching pipelines is
+\emph{drift}: small alignment errors in early pairs accumulate as the
+chain grows, causing the final panorama to curve, break, or fail
+entirely \cite{brown2007}. This problem is most severe for long
+sequences (more than 10 images) and in image regions with low texture,
+repetitive patterns, or dynamic content where sparse keypoint matching
+is unreliable.
+
+This project addresses the following question: can a modern dense
+feature matching method, specifically the RoMa model, provide
+sufficiently more robust pairwise correspondences to reduce drift and
+produce better panoramas on challenging, long sequences?
+
+\subsection{Objectives}
+
+The primary goals of this project are:
+\begin{enumerate}[noitemsep]
+  \item Implement a complete classical panorama stitching pipeline
+        using SIFT, FLANN, and a custom RANSAC estimator as a baseline.
+  \item Implement a second pipeline that replaces the matching stage
+        with RoMa dense correspondences while keeping other stages
+        identical.
+  \item Compare both pipelines on five benchmark sequences using
+        quantitative metrics (output canvas size, non-black pixel
+        coverage) and qualitative visual inspection.
+  \item Identify the conditions under which dense matching provides the
+        greatest improvement and characterise the remaining limitations.
+\end{enumerate}
+
+\subsection{Background}
+
+Image stitching has been extensively studied since the early work of
+Szeliski and Shum \cite{szeliski2006image}, who established the now
+standard pipeline of feature detection, matching, homography
+estimation, warping, and blending. Brown and Lowe \cite{brown2007}
+formalised automatic panorama construction with scale-invariant feature
+matching and bundle adjustment, and their approach remains the
+conceptual foundation for most practical systems including the OpenCV
+\texttt{Stitcher} class \cite{opencv}.
+
+% -----------------------------------------------------------------------
+% 2. Related Work
+% -----------------------------------------------------------------------
+\section{Related Work}
+
+\paragraph{Handcrafted feature matching.}
+Classical panorama pipelines rely on sparse local feature detectors
+such as SIFT \cite{lowe2004} and ORB, which encode local appearance
+using gradient histograms or binary comparisons. SIFT in particular
+has proven remarkably durable and is still the standard baseline in
+image stitching research. A FLANN k-nearest-neighbour matcher combined
+with Lowe's ratio test \cite{lowe2004} efficiently filters ambiguous
+matches before homography estimation. However, handcrafted descriptors
+struggle in low-texture regions, under strong illumination change, or
+when the scene undergoes large viewpoint differences --- conditions
+that commonly arise in long panorama sequences.
+
+\paragraph{Robust homography estimation.}
+RANSAC \cite{fischler1981} is the standard robust estimator for
+homography fitting in the presence of outlier matches. Variants such
+as MAGSAC \cite{barath2019magsac} improve reliability by marginalising
+over the inlier threshold rather than fixing it, and are available in
+recent OpenCV releases as \texttt{USAC\_MAGSAC}. The Direct Linear
+Transform (DLT) solved via SVD is used to compute the homography from
+a minimal set of four correspondences in each RANSAC iteration
+\cite{hartley2003}.
+
+\paragraph{Deep learning feature matchers.}
+Detector-based deep matchers such as SuperPoint learn repeatable
+keypoints end-to-end, while SuperGlue adds a graph neural network
+matching stage that reasons about the global assignment problem. These
+approaches substantially outperform handcrafted descriptors on
+standard benchmarks while retaining the sparse keypoint paradigm.
+
+\paragraph{Dense detector-free matchers.}
+Detector-free methods predict correspondences densely across the
+entire image pair, without requiring repeatable corners or blobs.
+LoFTR introduced a transformer architecture that exchanges context
+between the two images at a coarse resolution and then refines matches
+to pixel accuracy. RoMa \cite{edstedt2024roma} extends this idea with
+a coarse-to-fine architecture and an explicit certainty map, providing
+a confidence score for every predicted correspondence. Trained on
+large-scale outdoor data, RoMa achieves state-of-the-art results on
+several homography and relative pose benchmarks. Unlike sparse
+matchers, RoMa is inherently robust to low-texture regions because it
+does not depend on detectable keypoints. We use the pretrained
+\texttt{roma\_outdoor} weights without fine-tuning.
+
+\paragraph{Positioning of this work.}
+Prior studies have compared sparse and dense matchers for two-image
+homography estimation, but systematic evaluation within a
+\emph{sequential multi-image} stitching pipeline --- where pairwise
+errors chain together --- has received less attention. This project
+fills that gap on five real-world sequences of 6--18 images, and adds
+a homography quality gate and fallback mechanism specifically designed
+to prevent catastrophic error propagation in the chain.
+
+% -----------------------------------------------------------------------
+% 3. Requirements Analysis
+% -----------------------------------------------------------------------
+\section{Requirements Analysis}
+
+\subsection{Functional Requirements}
+
+The system must ingest ordered sequences of overlapping images from a
+directory, filtering out any previously saved result files to avoid
+re-processing artefacts. Before matching, each image is projected onto
+a spherical surface using a per-sequence horizontal field-of-view
+parameter, reducing the barrel distortion that would otherwise
+introduce systematic errors into subsequent homography estimation.
+
+The classical baseline pipeline must detect SIFT keypoints, compute
+128-dimensional descriptors, and match consecutive pairs via a FLANN
+k-nearest-neighbour matcher with Lowe's ratio test at threshold $0.7$.
+The RoMa pipeline must instead query the pretrained
+\texttt{roma\_outdoor} dense matcher, sample the top-$k$ matches by
+certainty, and back-project normalised coordinates to full-resolution
+pixels. Both pipelines must then estimate a $3 \times 3$ homography
+from the matched points using a RANSAC-based robust estimator with a
+configurable reprojection threshold.
+
+Because the RoMa pipeline is intended for longer, more challenging
+sequences, it must additionally validate each estimated homography
+through a geometric sanity gate --- checking finiteness, scale,
+shear, translation magnitude, and perspective component --- and
+substitute a median-motion fallback translation when any check fails.
+Both pipelines must blend all warped images onto a globally computed
+canvas using pixel-wise averaging, and persist the final panorama as a
+PNG file in a designated results directory.
+
+\begin{table}[H]
+\centering
+\caption{Summary of functional requirements.}
+\label{tab:fr}
+\begin{tabular}{lp{9cm}}
+\toprule
+ID & Requirement \\
+\midrule
+FR-1 & Read and sort images; exclude saved result files \\
+FR-2 & Apply spherical warping with configurable FOV \\
+FR-3 & SIFT + FLANN matching with Lowe's ratio test (baseline) \\
+FR-4 & RoMa dense matching with top-$k$ certainty sampling \\
+FR-5 & RANSAC-based homography estimation \\
+FR-6 & Homography quality gate with fallback translation (RoMa) \\
+FR-7 & Global canvas blending with pixel-wise averaging \\
+FR-8 & Save final panorama as PNG \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Non-Functional Requirements}
+
+Performance is a primary concern because the RoMa model requires deep
+neural network inference for every consecutive image pair. Both
+spherical warping and RoMa inference must therefore support optional
+CUDA GPU execution, with automatic fallback to CPU when no compatible
+device is available. The RoMa pipeline must also release GPU tensors
+after each pair and retry with a reduced input resolution on CUDA
+out-of-memory errors, ensuring the pipeline completes even on
+hardware with limited VRAM.
+
+The system must be robust against individual pair matching failures:
+failed pairs must be handled gracefully using a historical
+median-motion fallback rather than aborting the entire sequence.
+Configurability is required so that key hyperparameters --- field of
+view, number of sampled matches, match scale factor, RANSAC
+reprojection threshold, model resolutions, and minimum inlier ratio
+--- can all be adjusted via command-line arguments without modifying
+source code. Finally, the two pipelines must share common
+implementations of image I/O, spherical warping, canvas computation,
+and blending, isolating differences to the matching and homography
+estimation stages.
+
+\begin{table}[H]
+\centering
+\caption{Summary of non-functional requirements.}
+\label{tab:nfr}
+\begin{tabular}{lp{9cm}}
+\toprule
+ID & Requirement \\
+\midrule
+NFR-1 & GPU acceleration with automatic CPU fallback \\
+NFR-2 & Graceful handling of pair failures via median-motion fallback \\
+NFR-3 & CUDA OOM recovery via resolution retry \\
+NFR-4 & Configurable hyperparameters via command-line arguments \\
+NFR-5 & Shared I/O, warping, and blending code across both pipelines \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% -----------------------------------------------------------------------
+% 3. System Design and Architecture
+% -----------------------------------------------------------------------
+\section{System Design and Architecture}
+
+\subsection{High-Level Architecture}
+
+The system comprises two parallel processing pipelines that share
+preprocessing and postprocessing stages. Figure~\ref{fig:arch} provides
+a high-level block diagram.
+
+Both pipelines follow the same top-level flow:
+\begin{enumerate}[noitemsep]
+  \item \textbf{Ingest}: read and sort raw images from disk.
+  \item \textbf{Spherical Warp}: project each image onto a cylindrical
+        surface to compensate for horizontal distortion.
+  \item \textbf{Pairwise Matching}: extract correspondences between
+        consecutive image pairs (differs between pipelines).
+  \item \textbf{Homography Chain}: compose pairwise transforms
+        sequentially to obtain each image's transform relative to the
+        first image.
+  \item \textbf{Canvas Computation}: compute the minimal bounding
+        canvas that contains all warped images.
+  \item \textbf{Blend}: warp each image to the canvas and average
+        overlapping pixels.
+  \item \textbf{Save}: write the result PNG to disk.
+\end{enumerate}
+
+\begin{figure}[H]
+\centering
+\begin{tabular}{|c|}
+\hline
+\\
+\textbf{Image I/O} (shared) \\[4pt]
+$\downarrow$ \\[4pt]
+\textbf{Spherical Warp} (shared) \\[4pt]
+$\downarrow$ \\[4pt]
+\begin{tabular}{c|c}
+\textbf{Classical Pipeline} & \textbf{RoMa Pipeline} \\
+SIFT + FLANN + Ratio Test & RoMa Dense Match \\
+Custom RANSAC & USAC-MAGSAC \\
+& + Quality Gate \\
+\end{tabular} \\[4pt]
+$\downarrow$ \\[4pt]
+\textbf{Homography Chain Composition} (shared) \\[4pt]
+$\downarrow$ \\[4pt]
+\textbf{Canvas Computation \& Blending} (shared) \\[4pt]
+$\downarrow$ \\[4pt]
+\textbf{Output PNG} (shared) \\[4pt]
+\\
+\hline
+\end{tabular}
+\caption{High-level architecture of the two stitching pipelines.}
+\label{fig:arch}
+\end{figure}
+
+\subsection{Technology Stack}
+
+The entire system is implemented in \textbf{Python 3}, which provides
+a unified ecosystem for numerical computing, computer vision, and deep
+learning and allows both pipelines to share data structures and utility
+functions without any foreign-function overhead.
+
+\textbf{OpenCV 4} \cite{opencv} is the backbone of the classical
+pipeline and of shared stages in both pipelines. It supplies SIFT
+keypoint detection and 128-dimensional descriptor computation, the
+FLANN k-nearest-neighbour matcher, \texttt{cv2.findHomography} with
+RANSAC and USAC-MAGSAC support, perspective warping via
+\texttt{cv2.warpPerspective}, mask erosion, and all image I/O.
+
+\textbf{NumPy} handles all array arithmetic that falls outside OpenCV:
+$3\times3$ homography composition, canvas bounding-box computation
+from projected corner points, and pixel-level blending mask
+operations. Its vectorised operations keep the shared pipeline stages
+efficient even for large canvases.
+
+\textbf{PyTorch} \cite{pytorch} provides the tensor runtime and CUDA
+device management used by the RoMa model. It is also used optionally
+for GPU-accelerated spherical warping, where the index-gather operation
+maps naturally to tensor indexing on CUDA.
+
+\textbf{RoMa} \cite{edstedt2024roma} is loaded from a local checkout
+of the official repository. The \texttt{roma\_outdoor} pretrained
+checkpoint is fetched automatically via \texttt{torch.hub} on first
+use. The model accepts \texttt{PIL.Image} objects, which requires
+\textbf{Pillow} as a thin conversion layer between OpenCV's BGR NumPy
+arrays and RoMa's RGB PIL input format.
+
+\begin{table}[H]
+\centering
+\caption{Technology stack summary.}
+\label{tab:stack}
+\begin{tabular}{lll}
+\toprule
+Library & Version & Role in the system \\
+\midrule
+Python    & 3.x     & Implementation language \\
+OpenCV    & 4.x     & SIFT, FLANN, homography, warping, I/O \\
+NumPy     & --      & Array arithmetic, canvas computation, blending \\
+PyTorch   & 2.x     & RoMa inference, CUDA device management \\
+RoMa      & --      & Dense outdoor feature matching \\
+Pillow    & --      & BGR$\to$RGB conversion for RoMa input \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Data Structures}
+
+The main internal data structure is a list of $3 \times 3$ NumPy
+matrices representing the cumulative homographic transform of each
+image $i$ to the coordinate frame of image~0:
+\[
+  T_i = \prod_{j=1}^{i} H_{j \to j-1}, \qquad T_0 = I_3.
+\]
+where $H_{j \to j-1}$ is the pairwise homography that maps image $j$
+into the coordinate system of image $j-1$.
+
+Canvas geometry is stored as an integer width and height computed from
+the bounding box of all four corner points of every image after
+applying $T_i$ followed by a global translation homography that shifts
+the minimum corner to the origin.
+
+% -----------------------------------------------------------------------
+% 4. Implementation and Methodology
+% -----------------------------------------------------------------------
+\section{Implementation and Methodology}
+
+\subsection{Development Process}
+
+The project was developed iteratively. The classical baseline
+(\texttt{panorama.py}) was implemented and validated first on short
+sequences. The RoMa pipeline (\texttt{roma\_panorama.py}) was then
+built by replacing the matching module while reusing spherical warping,
+canvas computation, and blending code. Incremental debugging on single
+pairs was performed before running full sequences.
+
+\subsection{Spherical Warping}
+
+To reduce horizontal barrel distortion before matching, each image is
+projected onto a cylindrical surface using the following inverse
+mapping. Given an image of width $w$ and height $h$, the focal length
+is:
+\[
+  f = \frac{w}{2 \tan(\text{fov}/2)},
+\]
+where $\text{fov}$ is the horizontal field of view in radians. For
+each output pixel $(x, y)$, the angular coordinates are:
+\[
+  \theta = \frac{x - w/2}{f}, \qquad \phi = \frac{y - h/2}{f}.
+\]
+The corresponding 3-D Cartesian direction is:
+\[
+  \mathbf{p} = \begin{pmatrix}
+    \sin\theta\cos\phi \\ \sin\phi \\ \cos\theta\cos\phi
+  \end{pmatrix}.
+\]
+The source pixel is then read from the planar image at:
+\[
+  x' = f \cdot \frac{p_x}{p_z} + \frac{w}{2}, \qquad
+  y' = f \cdot \frac{p_y}{p_z} + \frac{h}{2}.
+\]
+
+Per-sequence field-of-view values used in experiments are 35 degrees for
+\texttt{carmel}, \texttt{fishbowl}, and \texttt{hotel}; 20 degrees for
+\texttt{goldengate}; and 65 degrees for \texttt{yard}.
+
+\subsection{Classical Baseline: SIFT and RANSAC}
+
+\paragraph{Feature extraction and matching.}
+SIFT keypoints and 128-dimensional descriptors are extracted from each
+image using OpenCV's \texttt{SIFT\_create()}. Consecutive pairs are
+matched using a FLANN k-nearest-neighbour matcher (KD-tree with 5
+trees, 50 checks). Lowe's ratio test \cite{lowe2004} is applied with
+threshold $0.7$: a match $(m, n)$ is kept only if
+$m.\text{distance} < 0.7 \cdot n.\text{distance}$.
+
+\paragraph{RANSAC and homography.}
+The custom RANSAC implementation (\texttt{panorama.py}:
+\texttt{ransac}) runs for 1\,000 iterations, each time drawing 4
+random matches and computing the homography via the Direct Linear
+Transform (DLT). Given $n \geq 4$ point correspondences
+$\{(\mathbf{x}_i, \mathbf{x}'_i)\}$, the DLT constructs the matrix:
+\[
+  A = \begin{bmatrix}
+    x_1 & y_1 & 1 & 0 & 0 & 0 & -x_1 x'_1 & -x'_1 y_1 & -x'_1 \\
+    0   & 0   & 0 & x_1 & y_1 & 1 & -y'_1 x_1 & -y'_1 y_1 & -y'_1 \\
+    \vdots & & & & & & & & \vdots
+  \end{bmatrix}
+\]
+and finds $\mathbf{h} = \arg\min_{\|\mathbf{h}\|=1} \|A\mathbf{h}\|$
+as the last row of $V^T$ in the SVD $A = U\Sigma V^T$. The solution is
+reshaped into a $3 \times 3$ matrix and normalised so that $H_{33} = 1$.
+
+The inlier count is the number of matches for which the symmetric
+reprojection error falls below 5 pixels. The iteration with the most
+inliers is kept.
+
+\paragraph{Blending.}
+Pairs are stitched sequentially: the current running panorama acts as
+the left image and the next frame as the right image. Overlapping
+pixels are averaged.
+
+\subsection{RoMa Pipeline}
+
+\paragraph{Dense matching.}
+Images are optionally downscaled by a configurable \texttt{match\_scale}
+factor (default 0.75) before being passed to the RoMa model to control
+GPU memory usage. RoMa returns a dense $H \times W \times 4$ warp
+tensor (normalised source and target coordinates) and a $H \times W$
+certainty map. Matches with certainty below a threshold
+(\texttt{sample\_thresh}, default 0.05) are discarded, and the top-$k$
+most certain matches are selected by $\arg\text{top-}k$ (deterministic,
+no random sampling).
+
+Coordinates are back-projected to full-resolution pixels by dividing
+by the downscale factors applied during matching:
+\[
+  x_{\text{full}} = \frac{x_{\text{match}}}{s_x}, \qquad
+  y_{\text{full}} = \frac{y_{\text{match}}}{s_y}.
+\]
+
+\paragraph{Robust homography.}
+Homographies are estimated with \texttt{cv2.findHomography} using
+\texttt{USAC\_MAGSAC} \cite{barath2019magsac} when available, falling
+back to standard RANSAC otherwise. The reprojection threshold is
+configurable (default 3 pixels) with confidence 0.999 and up to
+10\,000 iterations.
+
+A three-attempt retry strategy progressively relaxes constraints:
+increasing the number of samples by $1.3\times$ and $1.6\times$,
+lowering the certainty threshold, and raising the reprojection
+threshold. The best attempt by (inlier ratio, inlier count) is kept.
+
+\paragraph{Homography quality gate.}
+Before accepting a pairwise homography, several geometric sanity
+checks are applied to prevent catastrophic misalignments from
+propagating down the chain. First, all nine matrix entries must be
+finite numbers and $H_{33}$ must be non-zero. Second, the norms of
+the two columns of the upper-left $2\times2$ sub-matrix are checked
+to lie within $[0.35,\,3.0]$, ruling out extreme scale changes.
+Third, the normalised dot product of those two column vectors must
+satisfy $|\cos\angle| < 0.55$, rejecting homographies with excessive
+shear distortion. Fourth, the translation components are bounded by
+$|t_x| < 2.5\,w$ and $|t_y| < 0.9\,h$, preventing physically
+implausible shifts. Fifth, the perspective entries are constrained as
+$\max(|H_{31}|, |H_{32}|) < 5\times10^{-3}$. Finally, the estimated
+translation is compared against the running median of prior pairs:
+$|t_x - \tilde{t}_x| \leq \max(1.6|\tilde{t}_x|,\,120)$, and
+similarly for $t_y$. If any check fails, the homography is replaced
+by a pure translation $H_{\text{fallback}} = T(\tilde{t}_x,
+\tilde{t}_y)$ derived from the historical median, keeping the
+panorama growing consistently even under poor matching.
+
+\begin{table}[H]
+\centering
+\caption{Homography quality gate checks and their thresholds.}
+\label{tab:gate}
+\begin{tabular}{lll}
+\toprule
+Check & Criterion & Purpose \\
+\midrule
+Finiteness      & All entries finite, $H_{33}\neq0$                    & Numerical validity \\
+Scale           & $s_0,s_1 \in [0.35,\,3.0]$                          & Reject extreme zoom \\
+Shear           & $|\cos\angle(\mathbf{c}_0,\mathbf{c}_1)| < 0.55$    & Reject heavy distortion \\
+Translation     & $|t_x|<2.5w$,\; $|t_y|<0.9h$                       & Physically plausible shift \\
+Perspective     & $\max(|H_{31}|,|H_{32}|) < 5\times10^{-3}$         & Near-planar motion \\
+History consist.& $|t_x-\tilde{t}_x|\leq\max(1.6|\tilde{t}_x|,120)$ & Chain consistency \\
+Inlier ratio    & $r \geq 0.35$                                        & Sufficient match quality \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Global blending.}
+Unlike the classical pipeline, the RoMa pipeline computes all
+transforms first and blends in a single global pass using
+\texttt{blend\_images\_with\_transforms}. The global canvas is
+determined analytically from all corner projections
+($O(n)$), and each image is warped once to the full canvas, avoiding
+resampling artefacts from repeated interpolation.
+
+\subsection{Implementation Challenges}
+
+Running RoMa at native resolution on images of $768\times576$ pixels
+exhausts GPU memory on sequences longer than approximately eight
+images. The retry loop catches \texttt{torch.OutOfMemoryError},
+empties the CUDA cache via \texttt{torch.cuda.empty\_cache()}, and
+re-attempts the pair at a progressively lower \texttt{match\_scale},
+eliminating the need for manual per-sequence configuration.
+
+Composing many pairwise homographies in floating-point arithmetic can
+cause the $H_{33}$ entry to drift away from 1.0, introducing
+numerical instability in subsequent warps. The pipeline guards against
+this by normalising every composed transform immediately after
+accumulation:
+\[
+  T_i \leftarrow T_i / (T_i)_{33}.
+\]
+
+Because RoMa correspondences can produce homographies with non-trivial
+perspective components, the warped images do not fill rectangular
+regions on the canvas, leaving large black margins. These are
+suppressed during blending by combining a geometric mask --- derived
+from warping a binary all-ones source image --- with an intensity mask
+that treats any pixel with a colour-channel sum below 6 as background.
+
+\begin{table}[H]
+\centering
+\caption{Summary of implementation challenges and the solutions applied.}
+\label{tab:challenges}
+\begin{tabular}{p{4cm}p{8.5cm}}
+\toprule
+Challenge & Solution \\
+\midrule
+CUDA out-of-memory
+  & Catch \texttt{OutOfMemoryError}, clear cache, retry at reduced \texttt{match\_scale} \\[4pt]
+Homography chain instability
+  & Normalise $T_i \leftarrow T_i/(T_i)_{33}$ after every composition step \\[4pt]
+Empty border regions
+  & Combined geometric + intensity mask; pixels with sum $<6$ treated as background \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% -----------------------------------------------------------------------
+% 5. Testing and Evaluation
+% -----------------------------------------------------------------------
+\section{Testing and Evaluation}
+
+\subsection{Test Sequences}
+
+Five panorama sequences from the course dataset were used as test
+cases. Table~\ref{tab:sequences} summarises each sequence.
+
+\begin{table}[H]
+\centering
+\caption{Dataset sequences used for evaluation.}
+\label{tab:sequences}
+\begin{tabular}{lccc}
+\toprule
+Sequence & Images & FOV & Scene type \\
+\midrule
+\texttt{carmel}     & 18 & 35 degrees & Coastal landscape \\
+\texttt{fishbowl}   & 13 & 35 degrees & Indoor/wide angle \\
+\texttt{goldengate} &  6 & 20 degrees & Bridge, urban \\
+\texttt{hotel}      &  8 & 35 degrees & Interior corridor \\
+\texttt{yard}       &  9 & 65 degrees & Outdoor courtyard \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Evaluation Metrics}
+
+Canvas size (height $\times$ width in pixels) reflects how much
+the two pipelines diverge in their global geometric interpretation of
+a sequence. A very wide canvas relative to the number of images
+signals error accumulation or an over-expanded warp.
+
+Non-black pixel coverage quantifies how much of the allocated canvas
+is actually filled with image content. Pixels are counted as
+non-black when their colour-channel sum exceeds 6, giving:
+\[
+  \text{coverage} =
+  \frac{|\{(r,c) : \sum_k \text{img}[r,c,k] > 6\}|}
+       {H_{\text{canvas}} \cdot W_{\text{canvas}}}.
+\]
+Higher coverage is desirable, but it must be read alongside canvas
+size: a small canvas with high coverage can indicate a correctly
+compact result, while a large canvas with low coverage indicates many
+empty black border regions.
+
+Visual quality is assessed through qualitative inspection of the
+output images, focusing on seam visibility at pair boundaries,
+geometric coherence of straight lines and horizons across the full
+panorama, and the presence of ghosting artefacts caused by blending
+misaligned frames.
+
+\begin{table}[H]
+\centering
+\caption{Evaluation metrics used in this study.}
+\label{tab:metrics}
+\begin{tabular}{lll}
+\toprule
+Metric & Type & What it measures \\
+\midrule
+Canvas size (H$\times$W) & Quantitative & Global geometric consistency \\
+Non-black coverage       & Quantitative & Content fill rate of the canvas \\
+Visual quality           & Qualitative  & Seam visibility, coherence, ghosting \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Quantitative Results}
+
+Table~\ref{tab:results} shows canvas size and coverage for both pipelines.
+
+\begin{table}[H]
+\centering
+\caption{Comparison of classical and RoMa stitching pipelines. Coverage is the fraction of non-black pixels.}
+\label{tab:results}
+\begin{tabular}{lcccc}
+\toprule
+Sequence
+  & \multicolumn{2}{c}{Classical Baseline}
+  & \multicolumn{2}{c}{RoMa Pipeline} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+  & Size (H$\times$W) & Coverage
+  & Size (H$\times$W) & Coverage \\
+\midrule
+\texttt{carmel}     & $775\times5282$  & 0.7307 & $757\times3840$  & \textbf{0.7893} \\
+\texttt{fishbowl}   & $647\times3631$  & 0.7639 & $635\times3242$  & \textbf{0.8400} \\
+\texttt{goldengate} & $926\times2038$  & \textbf{0.8926} & $1287\times2454$ & 0.7672 \\
+\texttt{hotel}      & $788\times4207$  & 0.8471 & $924\times3914$  & 0.8046 \\
+\texttt{yard}       & $829\times4137$  & \textbf{0.7389} & $1180\times3966$ & 0.6141 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+RoMa achieves higher coverage on \texttt{carmel} and \texttt{fishbowl}
+(the two longest sequences), confirming that dense matching is most
+beneficial when the chain is long. The classical pipeline wins on
+\texttt{goldengate} and \texttt{yard} where the shorter sequence and
+strong structural features keep SIFT matching reliable, while the RoMa
+pipeline expands the canvas with non-trivial perspective components.
+
+\subsection{Qualitative Analysis}
+
+\paragraph{Carmel.}
+This 18-image sequence is the primary stress test. The classical result
+shows pronounced vertical seam lines and a piecewise-stitched
+appearance where consecutive pairs meet. The RoMa panorama has a
+smoother horizon and more consistent coastal geometry. The baseline
+canvas is notably wider (5\,282 vs.\ 3\,840 pixels), suggesting that
+error accumulation forces the warp to expand horizontally as the chain
+drifts.
+
+\paragraph{Fishbowl.}
+Both pipelines handle the fisheye-style indoor scene, but RoMa's
+$0.84$ coverage versus $0.76$ for the baseline indicates that it fills
+the canvas more completely, with fewer black borders caused by failed
+blending at the edges of warped frames.
+
+\paragraph{Goldengate.}
+The bridge's strong linear structures provide reliable SIFT matches,
+so the baseline achieves excellent coverage (0.89) at a compact canvas.
+The RoMa pipeline over-expands the canvas here, producing a large
+output with lower coverage. This is the clearest case where simple
+sparse matching is sufficient and dense matching does not add value.
+
+\paragraph{Hotel.}
+An interior corridor with moderate texture. Both pipelines produce
+acceptable panoramas. RoMa coverage (0.80) is slightly lower than the
+baseline (0.85), but visual inspection shows that RoMa avoids the
+colour discontinuities visible in the classical result near doorways.
+
+\paragraph{Yard.}
+RoMa's lower coverage (0.61 vs.\ 0.74) is explained by the large
+field of view (65 degrees), which causes some pairwise homographies to have
+significant perspective components. The quality gate catches some of
+these and substitutes fallback translations, but this also suppresses
+legitimate large-baseline movements, reducing fill rate. The classical
+pipeline is more compact and achieves higher coverage on this sequence.
+
+\begin{figure}[H]
+\centering
+\begin{minipage}[t]{0.47\textwidth}
+  \centering
+  \includegraphics[width=\linewidth]{../dataset/dataset/results/carmel_result.png}
+  \small Classical baseline -- \texttt{carmel}
+\end{minipage}
+\hfill
+\begin{minipage}[t]{0.47\textwidth}
+  \centering
+  \includegraphics[width=\linewidth]{../dataset/dataset/results_roma/carmel_result.png}
+  \small RoMa pipeline -- \texttt{carmel}
+\end{minipage}
+\caption{Comparison on the longest sequence (18 images). RoMa produces
+a more coherent global panorama with a smoother horizon, while the
+classical baseline shows stronger seam accumulation.}
+\label{fig:carmel}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\begin{minipage}[t]{0.47\textwidth}
+  \centering
+  \includegraphics[width=\linewidth]{../dataset/dataset/results/yard_result.png}
+  \small Classical baseline -- \texttt{yard}
+\end{minipage}
+\hfill
+\begin{minipage}[t]{0.47\textwidth}
+  \centering
+  \includegraphics[width=\linewidth]{../dataset/dataset/results_roma/yard_result.png}
+  \small RoMa pipeline -- \texttt{yard}
+\end{minipage}
+\caption{Comparison on \texttt{yard} (wide FOV, 9 images). The
+classical pipeline is more compact; RoMa preserves building geometry
+more naturally but at the cost of a larger canvas with more empty
+borders.}
+\label{fig:yard}
+\end{figure}
+
+% -----------------------------------------------------------------------
+% 6. Conclusions and Future Work
+% -----------------------------------------------------------------------
+\section{Conclusions and Future Work}
+
+\subsection{Summary}
+
+This project implemented and evaluated two panorama stitching
+pipelines. The classical SIFT-based baseline is lightweight, produces
+compact output on well-textured shorter sequences, and requires no
+deep learning infrastructure. The RoMa-based pipeline delivers more
+stable geometric alignment and higher image coverage on longer,
+challenging sequences by providing dense and highly confident
+correspondences that are less susceptible to the accumulated pairwise
+errors that degrade sparse-feature chains.
+
+The most significant finding is that the benefit of dense matching is
+strongly sequence-length dependent: for sequences of 6--8 images,
+both methods are competitive, but for sequences of 13--18 images the
+RoMa pipeline produces clearly more coherent results. The main costs
+are: (1) a larger output canvas with more empty border regions, (2)
+visible ghosting from simple averaging-based blending, and (3) much
+higher runtime due to deep network inference.
+
+\subsection{Future Work}
+
+The most impactful single improvement would be \textbf{global bundle
+adjustment} \cite{brown2007, hartley2003}: rather than composing
+pairwise homographies sequentially, all transforms would be jointly
+optimised to minimise reprojection error across every pair
+simultaneously, eliminating drift regardless of matching quality.
+This is the standard approach in production panorama systems and would
+benefit both pipelines equally.
+
+On the blending side, \textbf{multi-band (Laplacian pyramid) blending}
+\cite{szeliski2006image} would replace simple pixel averaging with
+frequency-aware compositing, producing seamless intensity and colour
+transitions. Combined with \textbf{graph-cut seam finding}, which
+places blend boundaries in low-contrast regions rather than at warp
+boundaries, the ghosting and colour jump artefacts observed in both
+pipelines could be largely eliminated.
+
+\textbf{Exposure and colour normalisation} --- a per-image gain
+compensation pass applied before blending --- would further reduce the
+visible brightness discontinuities that arise when consecutive images
+are captured under slightly different lighting conditions.
+
+For the RoMa pipeline specifically, switching to the
+\texttt{roma\_indoor} pretrained checkpoint for sequences such as
+\texttt{hotel} and \texttt{fishbowl} may improve correspondence
+quality on indoor data that differs from the outdoor training
+distribution. Additionally, replacing equal-weight averaging with
+\textbf{confidence-weighted blending} --- where each pixel contributes
+in proportion to its RoMa certainty score --- would give higher
+weight to well-matched regions and lower weight to uncertain areas.
+
+\begin{table}[H]
+\centering
+\caption{Proposed future improvements and their expected impact.}
+\label{tab:future}
+\begin{tabular}{p{4.5cm}p{3cm}p{5cm}}
+\toprule
+Improvement & Applies to & Expected benefit \\
+\midrule
+Global bundle adjustment   & Both pipelines  & Eliminates drift in long chains \\
+Multi-band blending        & Both pipelines  & Seamless colour/intensity transitions \\
+Graph-cut seam finding     & Both pipelines  & Invisible blend boundaries \\
+Exposure normalisation     & Both pipelines  & Removes brightness jumps \\
+RoMa indoor checkpoint     & RoMa pipeline   & Better indoor sequence quality \\
+Confidence-weighted blend  & RoMa pipeline   & Higher weight for certain regions \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% -----------------------------------------------------------------------
+% References
+% -----------------------------------------------------------------------
+\begin{thebibliography}{99}
+
+\bibitem{lowe2004}
+D.~G. Lowe,
+``Distinctive image features from scale-invariant keypoints,''
+\textit{International Journal of Computer Vision},
+vol.~60, no.~2, pp.~91--110, 2004.
+doi: 10.1023/B:VISI.0000029664.99615.94
+
+\bibitem{brown2007}
+M.~Brown and D.~G. Lowe,
+``Automatic panoramic image stitching using invariant features,''
+\textit{International Journal of Computer Vision},
+vol.~74, no.~1, pp.~59--73, 2007.
+doi: 10.1007/s11263-006-0002-3
+
+\bibitem{edstedt2024roma}
+J.~Edstedt, Q.~Wang, G.~B\"{o}kman, M.~Wadenb\"{a}ck, and M.~Felsberg,
+``{RoMa}: Robust dense feature matching,''
+in \textit{Proc. IEEE/CVF Conf. Computer Vision and Pattern Recognition (CVPR)},
+pp.~19790--19800, 2024.
+
+\bibitem{opencv}
+{OpenCV Development Team},
+``{OpenCV}: Open source computer vision library,''
+\url{https://opencv.org/}, version 4.x, 2023.
+
+\bibitem{pytorch}
+A.~Paszke \textit{et al.},
+``{PyTorch}: An imperative style, high-performance deep learning library,''
+in \textit{Advances in Neural Information Processing Systems},
+vol.~32, 2019.
+
+\bibitem{fischler1981}
+M.~A. Fischler and R.~C. Bolles,
+``Random sample consensus: A paradigm for model fitting with applications to
+image analysis and automated cartography,''
+\textit{Communications of the ACM},
+vol.~24, no.~6, pp.~381--395, 1981.
+doi: 10.1145/358669.358692
+
+\bibitem{hartley2003}
+R.~Hartley and A.~Zisserman,
+\textit{Multiple View Geometry in Computer Vision},
+2nd~ed. Cambridge University Press, 2003.
+
+\bibitem{barath2019magsac}
+D.~Barath, J.~Noskova, and J.~Matas,
+``{MAGSAC}: Marginalizing sample consensus,''
+in \textit{Proc. IEEE/CVF Conf. Computer Vision and Pattern Recognition (CVPR)},
+pp.~10197--10205, 2019.
+
+\bibitem{szeliski2006image}
+R.~Szeliski and H.-Y. Shum,
+``Creating full view panoramic image mosaics and environment maps,''
+in \textit{Proc. ACM SIGGRAPH}, pp.~251--258, 1997.
+
+\end{thebibliography}
+
+% -----------------------------------------------------------------------
+% Appendices
+% -----------------------------------------------------------------------
+\appendix
+
+\section{Key Algorithm Listings}
+
+\subsection{Spherical Warping (NumPy)}
+
+\begin{lstlisting}[style=pythonstyle, caption={Spherical warp using NumPy.}]
+def spherical_warp(img, fov_degrees):
+    h, w = img.shape[:2]
+    fov = np.deg2rad(fov_degrees)
+    focal_length = w / (2 * np.tan(fov / 2))
+
+    yy, xx = np.indices((h, w), dtype=np.float32)
+    theta = (xx - w / 2) / focal_length
+    phi   = (yy - h / 2) / focal_length
+    x_cart = np.sin(theta) * np.cos(phi)
+    y_cart = np.sin(phi)
+    z_cart = np.cos(theta) * np.cos(phi)
+
+    x_new = focal_length * x_cart / z_cart + w / 2
+    y_new = focal_length * y_cart / z_cart + h / 2
+
+    valid = (x_new >= 0) & (x_new < w) & (y_new >= 0) & (y_new < h)
+    x_idx = np.clip(x_new.astype(np.int32), 0, w - 1)
+    y_idx = np.clip(y_new.astype(np.int32), 0, h - 1)
+
+    warped = np.zeros_like(img)
+    warped[valid] = img[y_idx[valid], x_idx[valid]]
+    return warped
+\end{lstlisting}
+
+\subsection{Homography Quality Gate (RoMa Pipeline)}
+
+\begin{lstlisting}[style=pythonstyle, caption={Key checks in the homography quality gate.}]
+def homography_quality_gate(H, curr_shape, inlier_ratio,
+                            tx_ref=None, ty_ref=None,
+                            min_inlier_ratio=0.35):
+    if not np.isfinite(H).all():
+        return False, "non_finite"
+    if inlier_ratio < min_inlier_ratio:
+        return False, f"low_inlier_ratio:{inlier_ratio:.3f}"
+
+    h = H / H[2, 2]
+    s0 = np.linalg.norm(h[:2, 0])
+    s1 = np.linalg.norm(h[:2, 1])
+    if not (0.35 <= s0 <= 3.0 and 0.35 <= s1 <= 3.0):
+        return False, f"scale_out_of_range:{s0:.2f},{s1:.2f}"
+
+    shear = abs(np.dot(h[:2,0], h[:2,1]) / max(s0*s1, 1e-8))
+    if shear > 0.55:
+        return False, f"high_shear:{shear:.2f}"
+
+    tx, ty = h[0, 2], h[1, 2]
+    img_h, img_w = curr_shape[:2]
+    if abs(tx) > 2.5 * img_w or abs(ty) > 0.9 * img_h:
+        return False, "translation_out_of_range"
+
+    if max(abs(h[2, 0]), abs(h[2, 1])) > 5e-3:
+        return False, "high_perspective"
+
+    return True, "ok"
+\end{lstlisting}
+
+\subsection{Dataset and Experimental Configuration}
+
+\begin{table}[H]
+\centering
+\caption{RoMa pipeline hyperparameters used in experiments.}
+\label{tab:params}
+\begin{tabular}{lc}
+\toprule
+Parameter & Value \\
+\midrule
+Coarse resolution          & 448 \\
+Upsample resolution        & 672 \\
+Sampled correspondences    & 600 \\
+Match scale factor         & 0.60 \\
+Certainty threshold        & 0.05 \\
+RANSAC reprojection thresh & 3.0 px \\
+Min. inlier ratio          & 0.35 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\end{document}
+
